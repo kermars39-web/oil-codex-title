@@ -228,11 +228,25 @@ def item_text(item):
     return clean_text(item.get("text", ""))
 
 
+def _earlier_goal(turns, stop):
+    """只查窗口之前的首条有效用户消息，跳过工具和助手正文。"""
+    for index in range(stop):
+        for item in turns[index].get("items", []):
+            if item.get("type") == "userMessage":
+                text = item_text(item)
+                if text:
+                    return text
+    return ""
+
+
 def snapshot(thread, config):
     """只给命名模型用户与最终回答；用最新轮次 ID 检测生成期间的新活动。"""
     turns = thread.get("turns", [])
-    effective = []
-    for turn in turns:
+    # 从末尾找足有效轮次。空轮、工具轮和只有助手回复的轮次不占名额。
+    selected = []
+    original = ""
+    for index in range(len(turns) - 1, -1, -1):
+        turn = turns[index]
         messages = []
         for item in turn.get("items", []):
             kind = item.get("type")
@@ -243,10 +257,16 @@ def snapshot(thread, config):
             text = item_text(item)
             if text:
                 messages.append({"role": "user" if kind == "userMessage" else "assistant", "text": text})
-        if any(m["role"] == "user" for m in messages):
-            effective.append({"id": turn["id"], "messages": messages})
+        first_user = next((m["text"] for m in messages if m["role"] == "user"), "")
+        if not first_user:
+            continue
+        selected.append({"id": turn["id"], "messages": messages})
+        original = first_user
+        if len(selected) == config["recent_turns"]:
+            original = _earlier_goal(turns, index) or original
+            break
+    selected.reverse()
     title = thread.get("name") or ""
-    selected = effective[-config["recent_turns"]:]
     budget = config["max_context_chars"]
     # 为每轮的用户目标保留空间；助手长回答不能挤掉其他轮。
     per_message = max(200, (budget - 2000) // max(1, sum(len(t["messages"]) for t in selected)))
@@ -254,19 +274,16 @@ def snapshot(thread, config):
         {"role": m["role"], "text": m["text"][:min(per_message, 1200 if m["role"] == "user" else 500)]}
         for m in t["messages"]
     ]} for t in selected]
-    original = ""
-    if effective:
-        original = next(m["text"] for m in effective[0]["messages"] if m["role"] == "user")[:800]
     latest_id = turns[-1]["id"] if turns else None
     context = {"current_title": title, "project_hint": project_hint(thread),
-               "original_goal": original, "recent_turns": recent}
+               "original_goal": original[:800], "recent_turns": recent}
     signature = json.dumps({"policy_version": POLICY_VERSION, "title_style": config.get("title_style", "emoji"), "project_hint": context["project_hint"],
-                           "latest_id": latest_id, "effective": effective[-config["recent_turns"]:]},
+                           "latest_id": latest_id, "effective": selected},
                            ensure_ascii=False, sort_keys=True)
     fingerprint = hashlib.sha256(signature.encode()).hexdigest()
     scope_key = hashlib.sha256(str(thread["cwd"]).encode()).hexdigest() if thread.get("cwd") else ""
     return {"title": title, "latest_id": latest_id, "fingerprint": fingerprint,
-            "context": context, "has_messages": bool(effective), "scope_key": scope_key}
+            "context": context, "has_messages": bool(selected), "scope_key": scope_key}
 
 
 def validate_candidate(candidate, current_title, title_style="emoji"):
