@@ -205,7 +205,6 @@ def project_hint(thread):
 
 
 def conflicting_titles(root, thread_id, candidate, scope_key=""):
-    conflicts = set()
     for path in (root / "threads").glob("*.json"):
         if path.stem == thread_id:
             continue
@@ -215,10 +214,10 @@ def conflicting_titles(root, thread_id, candidate, scope_key=""):
             continue
         if state.get("scope_key", "") != scope_key:
             continue
-        other = state.get("last_seen_title")
-        if other == candidate:
-            conflicts.add(other)
-    return sorted(conflicts)
+        if state.get("last_seen_title") == candidate:
+            # 只匹配候选原文，后续同名记录不会提供新的冲突标题。
+            return [candidate]
+    return []
 
 
 def item_text(item):
@@ -411,8 +410,10 @@ def _process_thread(backend, generator, thread_id, root, config, *, apply=False,
         except ModelSkipped as exc:
             return {"status": exc.status}
         candidate = validate_candidate(candidate, before["title"], config.get("title_style", "emoji"))
-        conflicts = conflicting_titles(root, thread_id, candidate["title"], before["scope_key"])
-        if candidate["action"] == "rename" and conflicts:
+        conflicts = []
+        if candidate["action"] == "rename":
+            conflicts = conflicting_titles(root, thread_id, candidate["title"], before["scope_key"])
+        if conflicts:
             try:
                 ensure_title_active(backend, thread_id, root)
                 candidate, retry_usage = generator({**before["context"], "conflicting_titles": conflicts,
