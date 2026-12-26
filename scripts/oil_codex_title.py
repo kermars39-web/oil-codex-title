@@ -111,7 +111,7 @@ def thread_lock(root, thread_id, wait_seconds=0):
 
 
 @contextmanager
-def worker_slot(root, limit, wait_seconds):
+def worker_slot(root, limit, wait_seconds, on_wait=None):
     """不同话题共享进程池配额，等待时间算入模型预算。"""
     deadline = time.monotonic() + wait_seconds
     while True:
@@ -123,12 +123,15 @@ def worker_slot(root, limit, wait_seconds):
         if time.monotonic() >= deadline:
             yield False
             return
+        if on_wait:
+            on_wait()
+            on_wait = None
         time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 
 
-def limited_title(binary, root, config, context, *, before_model=None):
+def limited_title(binary, root, config, context, *, before_model=None, on_wait=None):
     deadline = time.monotonic() + config["model_timeout_seconds"]
-    with worker_slot(root, config["max_parallel_workers"], config["model_timeout_seconds"]) as acquired:
+    with worker_slot(root, config["max_parallel_workers"], config["model_timeout_seconds"], on_wait) as acquired:
         remaining = deadline - time.monotonic()
         if not acquired or remaining <= 0:
             raise BackendError("后台命名并发已满；本次保留原标题")
@@ -136,13 +139,34 @@ def limited_title(binary, root, config, context, *, before_model=None):
                               before_model=before_model)
 
 
-def ensure_title_active(backend, thread_id, root):
+def ensure_title_active(backend, thread_id, root, *, event_turn=None):
     if backend.is_archived(thread_id):
         raise ModelSkipped("archived")
+    if event_turn:
+        _, pending = read_settled_thread(backend, thread_id, event_turn, timeout=0)
+        if pending:
+            raise ModelSkipped(pending)
     if not load_config(root)["enabled"]:
         raise ModelSkipped("disabled")
     if read_json(state_path(root, thread_id)).get("locked"):
         raise ModelSkipped("locked")
+
+
+def title_generator(binary, root, config, backend, thread_id, event_turn):
+    """一次 Stop 的所有模型启动共用检查，首次无等待时复用入口的轮次判断。"""
+    turn_to_check = None
+
+    def require_recheck():
+        nonlocal turn_to_check
+        turn_to_check = event_turn
+
+    def before_model():
+        ensure_title_active(backend, thread_id, root, event_turn=turn_to_check)
+        # 之后无论是内部格式复核还是同组重名重试，都必须再次核对最新轮次。
+        require_recheck()
+
+    return lambda context: limited_title(binary, root, config, context,
+                                         before_model=before_model, on_wait=require_recheck)
 
 
 def read_settled_thread(backend, thread_id, event_turn, timeout=5):
@@ -586,12 +610,10 @@ def main():
                         atomic_json(path, state)
                         result = {"status": args.command, "title": state["last_seen_title"]}
                 else:
-                    result = process_thread(
-                        backend, lambda context: limited_title(binary, root, config, context,
-                            before_model=lambda: ensure_title_active(backend, thread_id, root)),
-                        thread_id, root, config, apply=is_hook or args.apply,
-                        event_turn=turn_id if is_hook else None,
-                    )
+                    event_turn = turn_id if is_hook else None
+                    generator = title_generator(binary, root, config, backend, thread_id, event_turn)
+                    result = process_thread(backend, generator, thread_id, root, config,
+                                            apply=is_hook or args.apply, event_turn=event_turn)
                     if is_hook and result["status"] not in ("renamed", "kept"):
                         audit(root, thread_id, result)
         if not is_hook:

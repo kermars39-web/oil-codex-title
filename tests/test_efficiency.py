@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -52,6 +53,104 @@ class EfficiencyTests(unittest.TestCase):
 
     def records(self):
         return [json.loads(p.read_text(encoding='utf-8')) for p in (self.root / 'usage').glob('*/*.json')]
+
+    def run_stop(self, model=None):
+        event = {'hook_event_name': 'Stop', 'session_id': ID, 'turn_id': fixtures.TURN}
+        output = io.StringIO()
+        with patch.dict(os.environ, {'OIL_CODEX_TITLE_WORKER': '0'}), \
+             patch.object(title, 'data_dir', return_value=self.root), \
+             patch.object(title, 'find_codex', return_value='unused'), \
+             patch.object(title, 'CodexBackend') as factory, \
+             patch.object(self.backend, 'read', wraps=self.backend.read) as read, \
+             patch.object(sys, 'argv', ['title', 'hook']), \
+             patch.object(sys, 'stdin', io.StringIO(json.dumps(event))), patch.object(sys, 'stdout', output), \
+             patch('codex_adapter.subprocess.run', side_effect=model or self.fake_run) as run:
+            factory.return_value.__enter__.return_value = self.backend
+            self.assertEqual(title.main(), 0)
+        self.assertEqual(json.loads(output.getvalue()), {})
+        for call in run.call_args_list:
+            self.assertNotIn('event_turn', json.loads(call.kwargs['input']))
+        return run.call_count, read.call_count
+
+    def test_stop_fast_path_has_no_extra_thread_read(self):
+        # 入口、写入前复查、写入后核验。
+        self.assertEqual(self.run_stop(), (1, 3))
+        self.assertEqual(len(self.backend.writes), 1)
+
+    def run_queued_stop(self, on_wait=None):
+        title.atomic_json(self.root / 'config.json', {'max_parallel_workers': 1})
+        with ExitStack() as busy:
+            self.assertTrue(busy.enter_context(title.worker_slot(self.root, 1, 0)))
+
+            def release_slot(_):
+                if on_wait:
+                    on_wait()
+                busy.close()
+
+            with patch.object(title.time, 'sleep', side_effect=release_slot) as wait:
+                counts = self.run_stop()
+        wait.assert_called_once()
+        return counts
+
+    def test_stop_still_current_after_wait_runs_once(self):
+        self.assertEqual(self.run_queued_stop(), (1, 4))
+        self.assertEqual(len(self.backend.writes), 1)
+
+    def test_stop_superseded_while_all_slots_busy_skips_first_call(self):
+        self.assertEqual(self.run_queued_stop(lambda: self.append('下一轮')), (0, 2))
+        self.assertEqual(self.backend.writes, [])
+        self.assertEqual(self.records(), [])
+        self.assertFalse(title.state_path(self.root, ID).exists())
+
+    def test_stop_superseded_before_format_or_conflict_retry(self):
+        for reason in ('format', 'collision'):
+            with self.subTest(reason=reason):
+                self.backend = fixtures.FakeBackend()
+                self.candidate = fixtures.proposal({})[0]
+                if reason == 'format':
+                    self.candidate['action'] = 'keep'
+                else:
+                    title.atomic_json(title.state_path(self.root, fixtures.NEW_TURN),
+                                      {'last_seen_title': self.candidate['title']})
+
+                def moved(args, **kw):
+                    result = self.fake_run(args, **kw)
+                    self.append('下一轮')
+                    return result
+
+                before = len(self.records())
+                self.assertEqual(self.run_stop(moved), (1, 2))
+                self.assertEqual(self.backend.writes, [])
+                self.assertFalse(title.state_path(self.root, ID).exists())
+                rows = self.records()
+                self.assertEqual(len(rows), before + 1)
+                for row in rows:
+                    self.assertEqual((row['status'], row['outcome'], row['usage']),
+                                     ('completed', 'outdated_event', USAGE))
+
+    def test_stop_retry_still_runs_when_turn_is_current(self):
+        self.candidate['action'] = 'keep'
+        self.assertEqual(self.run_stop(), (2, 3))
+        self.assertEqual(len(self.records()), 2)
+        self.assertEqual(self.backend.writes, [])
+
+    def test_stop_recheck_spends_the_remaining_retry_budget(self):
+        self.candidate['action'] = 'keep'
+        read_thread = self.backend.read
+        elapsed = 0
+
+        def delayed_read(thread_id):
+            nonlocal elapsed
+            if self.records():
+                elapsed += self.config['model_timeout_seconds'] + 1
+            return read_thread(thread_id)
+
+        with patch.object(self.backend, 'read', side_effect=delayed_read), \
+             patch.object(title.time, 'monotonic', side_effect=lambda: elapsed):
+            self.assertEqual(self.run_stop(), (1, 2))
+        row, = self.records()
+        self.assertEqual((row['outcome'], row['usage']), ('error', USAGE))
+        self.assertEqual(self.backend.writes, [])
 
     def test_confirmations_skip_twice_then_model_rechecks(self):
         self.process()
