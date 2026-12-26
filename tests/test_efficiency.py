@@ -65,6 +65,32 @@ class EfficiencyTests(unittest.TestCase):
         self.assertEqual(model.call_count, 1)
         self.assertEqual(title.read_json(title.state_path(self.root, ID))['confirmation_skips'], 0)
 
+    def test_keep_and_confirmation_do_not_scan_other_titles(self):
+        self.backend.thread['name'] = self.candidate['title']
+        keep = Mock(return_value=({'action': 'keep', 'title': '', 'reason': '主线不变'}, {}))
+        with patch.object(title, 'conflicting_titles', side_effect=AssertionError('保留标题不查重')):
+            self.assertEqual(self.process(keep)['status'], 'kept')
+            self.append()
+            self.assertEqual(self.process(keep)['skip_reason'], 'confirmation_only')
+        keep.assert_called_once()
+        self.assertEqual(self.backend.writes, [])
+
+    def test_conflict_scan_stops_only_at_first_exact_peer_match(self):
+        candidate = self.candidate['title']
+        current, broken, elsewhere, different, match, later = [
+            title.state_path(self.root, key) for key in (ID, 'broken', 'elsewhere', 'different', 'match', 'later')]
+        title.atomic_json(current, {'scope_key': 'here', 'last_seen_title': candidate})
+        broken.write_text('{', encoding='utf-8')
+        title.atomic_json(elsewhere, {'scope_key': 'other', 'last_seen_title': candidate})
+        title.atomic_json(different, {'scope_key': 'here', 'last_seen_title': candidate + '二'})
+        title.atomic_json(match, {'scope_key': 'here', 'last_seen_title': candidate})
+        title.atomic_json(later, {'scope_key': 'here', 'last_seen_title': candidate})
+        paths = [current, broken, elsewhere, different, match, later]
+        with (patch.object(Path, 'glob', return_value=iter(paths)),
+              patch.object(title, 'read_json', wraps=title.read_json) as read):
+            self.assertEqual(title.conflicting_titles(self.root, ID, candidate, 'here'), [candidate])
+        self.assertEqual([call.args[0] for call in read.call_args_list], [broken, elsewhere, different, match])
+
     def test_substantive_messages_and_attachments_still_call_model(self):
         for text, parts in [('好的，换成支付功能', []), ('推送', []), ('修复', []), ('okay?', []),
                             ('好的', [{'type': 'image', 'url': 'fixture'}]), ('改用英文命名', [])]:

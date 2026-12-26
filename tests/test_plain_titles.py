@@ -45,6 +45,16 @@ class PlainTitleTests(unittest.TestCase):
         self.assertEqual(result["skip_reason"], "confirmation_only")
         self.assertEqual(model.call_count, 1)
 
+    def test_keep_converted_to_plain_rename_still_checks_conflicts(self):
+        self.backend.thread["name"] = "📝 会议室预约｜冲突处理规则"
+        title.atomic_json(title.state_path(self.root, fixtures.NEW_TURN),
+                          {"last_seen_title": "会议室预约｜冲突处理规则"})
+        model = Mock(return_value=({"action": "keep", "title": "", "reason": "主线准确"}, {}))
+        self.assertEqual(self.process(model)["status"], "ambiguous_title")
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(model.call_args.args[0]["conflicting_titles"], ["会议室预约｜冲突处理规则"])
+        self.assertEqual(self.backend.writes, [])
+
     def test_style_change_rechecks_unchanged_history(self):
         self.config["title_style"] = "emoji"
         title.atomic_json(self.root / "config.json", self.config)
